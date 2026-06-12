@@ -1,0 +1,35 @@
+# Infrastructure-only stack — use with:
+#   docker compose -f docker-compose.yml -f docker-compose.infra.yml --env-file .env up -d
+#
+# Starts only: PostgreSQL (pgvector), Redis, RabbitMQ, Kong, Konga
+# Microservices are excluded via profiles.
+
+services:
+  auth-service:
+    profiles: ["apps"]
+
+  user-service:
+    profiles: ["apps"]
+
+  document-service:
+    profiles: ["apps"]
+
+  ai-service:
+    profiles: ["apps"]
+
+  chat-service:
+    profiles: ["apps"]
+
+  notification-service:
+    profiles: ["apps"]
+
+  kong:
+    profiles: ["gateway"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  konga:
+    depends_on:
+      postgres:
+        condition: service_healthy

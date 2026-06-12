@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: knowledgebase
+
+resources:
+  - namespace.yaml
+  - configmaps/app-config.yaml
+  - secrets/postgres-secret.yaml
+  - secrets/rabbitmq-secret.yaml
+  - ../services/auth-service/
+  - ../services/user-service/deployment.yaml
+  - ../services/document-service/deployment.yaml
+  - ../services/ai-service/deployment.yaml
+  - ../services/chat-service/deployment.yaml
+  - ../services/notification-service/deployment.yaml
+  - ../services/compromiser-service/deployment.yaml
+  - ../services/healer-service/deployment.yaml
+  - ../infra/postgresql/statefulset.yaml
+  - ../infra/redis/deployment.yaml
+  - ../infra/rabbitmq/statefulset.yaml
+  - ../infra/kong/configmap.yaml
+  - ../infra/kong/deployment.yaml
+  - ../infra/konga/deployment.yaml

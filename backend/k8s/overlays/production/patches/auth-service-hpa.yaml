@@ -1,0 +1,8 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: auth-service
+  namespace: knowledgebase
+spec:
+  minReplicas: 3
+  maxReplicas: 20

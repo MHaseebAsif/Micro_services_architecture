@@ -1,0 +1,8 @@
+# Inject JWT claims as upstream headers
+name: request-transformer
+config:
+  add:
+    headers:
+      - "X-User-Id:$(jwt.sub)"
+      - "X-Tenant-Id:$(jwt.tenant_id)"
+      - "X-Roles:$(jwt.roles)"

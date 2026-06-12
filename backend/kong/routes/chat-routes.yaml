@@ -1,0 +1,10 @@
+service: chat-service
+upstream: http://chat-service:8005/api/v1/chats
+path: /api/chat
+strip_path: true
+plugins:
+  - cors
+  - jwt
+  - request-transformer
+  - rate-limiting
+  - file-log

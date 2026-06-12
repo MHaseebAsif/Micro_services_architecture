@@ -1,0 +1,8 @@
+# Rate limiting — use Redis in production (policy: redis)
+name: rate-limiting
+config:
+  minute: 120
+  hour: 5000
+  policy: local
+  fault_tolerant: true
+  hide_client_headers: false

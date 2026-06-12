@@ -1,0 +1,644 @@
+# =============================================================================
+# AI Knowledge Base SaaS — Production Docker Compose
+#
+# Network strategy:
+#   kb-gateway  — Edge layer (Kong proxy, Konga). Only layer exposed to clients.
+#   kb-services — Application microservices. Internal service-to-service traffic.
+#   kb-data     — Stateful infrastructure (Postgres, Redis, RabbitMQ). Isolated.
+#
+# Usage:
+#   docker compose --env-file .env up -d --build
+#   docker compose --profile debug up -d          # also expose 8001-8006 on host
+#   docker compose --profile infra up -d          # infrastructure only
+# =============================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-kb}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging: *default-logging
+  networks:
+    - kb-services
+    - kb-data
+  env_file:
+    - .env
+  deploy:
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 512M
+      reservations:
+        cpus: "0.25"
+        memory: 256M
+
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 15s
+  timeout: 10s
+  retries: 8
+  start_period: 60s
+
+services:
+  # ---------------------------------------------------------------------------
+  # DATA LAYER — kb-data network only (no gateway access)
+  # ---------------------------------------------------------------------------
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: kb-postgres
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-data
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
+    ports:
+      - "${POSTGRES_PUBLISH_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+
+  redis:
+    image: redis:7-alpine
+    container_name: kb-redis
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-data
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redis_data:/data
+      - ./config/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ports:
+      - "${REDIS_PUBLISH_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.1"
+          memory: 128M
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: kb-rabbitmq
+    restart: unless-stopped
+    logging: *default-logging
+    hostname: rabbitmq
+    networks:
+      - kb-data
+      - kb-services
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-kb}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD is required}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit log_levels [{connection,warning}]"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./config/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    ports:
+      - "${RABBITMQ_AMQP_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    healthcheck:
+      # ping can take 30s+ on Docker Desktop — timeout must exceed that
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 30s
+      timeout: 60s
+      retries: 10
+      start_period: 180s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  # ---------------------------------------------------------------------------
+  # APPLICATION LAYER — kb-services + kb-data
+  # ---------------------------------------------------------------------------
+
+  db-init:
+    image: pgvector/pgvector:pg16
+    container_name: kb-db-init
+    restart: "no"
+    logging: *default-logging
+    networks:
+      - kb-data
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+    volumes:
+      - ./scripts/db-init.sh:/db-init.sh:ro
+    entrypoint: ["sh", "-c", "tr -d '\\r' < /db-init.sh | sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  auth-migrate:
+    build:
+      context: ..
+      dockerfile: auth-service/Dockerfile
+      args:
+        SERVICE_PORT: "8001"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/auth-service:${IMAGE_TAG:-latest}
+    container_name: kb-auth-migrate
+    restart: "no"
+    networks:
+      - kb-data
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${AUTH_DATABASE_URL}
+      DB_GENERATE_SCHEMAS: "false"
+    entrypoint: ["/docker-migrate.sh"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    profiles:
+      - migrate
+
+  auth-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: auth-service/Dockerfile
+      args:
+        SERVICE_PORT: "8001"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/auth-service:${IMAGE_TAG:-latest}
+    container_name: kb-auth-service
+    environment:
+      DATABASE_URL: ${AUTH_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+      DB_GENERATE_SCHEMAS: "true"
+    expose:
+      - "8001"
+    ports:
+      - "${AUTH_SERVICE_PORT:-8001}:8001"
+    volumes:
+      # Stable JWT keys — must match backend/kong/kong.yml rsa_public_key
+      - ../auth-service/configs/keys:/app/configs/keys:ro
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/health')\""]
+      <<: *healthcheck-defaults
+
+  user-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: user-service/Dockerfile
+      args:
+        SERVICE_PORT: "8002"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/user-service:${IMAGE_TAG:-latest}
+    container_name: kb-user-service
+    environment:
+      DATABASE_URL: ${USER_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+    expose:
+      - "8002"
+    ports:
+      - "${USER_SERVICE_PORT:-8002}:8002"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health')\""]
+      <<: *healthcheck-defaults
+
+  document-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: document-service/Dockerfile
+      args:
+        SERVICE_PORT: "8003"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/document-service:${IMAGE_TAG:-latest}
+    container_name: kb-document-service
+    environment:
+      DATABASE_URL: ${DOCUMENT_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai-service:8004}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+    expose:
+      - "8003"
+    ports:
+      - "${DOCUMENT_SERVICE_PORT:-8003}:8003"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8003/health')\""]
+      <<: *healthcheck-defaults
+
+  ai-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: ai-service/Dockerfile
+      args:
+        SERVICE_PORT: "8004"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/ai-service:${IMAGE_TAG:-latest}
+    container_name: kb-ai-service
+    environment:
+      DATABASE_URL: ${AI_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-text-embedding-3-small}
+      DOCUMENT_SERVICE_URL: ${DOCUMENT_SERVICE_URL:-http://document-service:8003}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+    expose:
+      - "8004"
+    ports:
+      - "${AI_SERVICE_PORT:-8004}:8004"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8004/health')\""]
+      <<: *healthcheck-defaults
+
+  chat-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: chat-service/Dockerfile
+      args:
+        SERVICE_PORT: "8005"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/chat-service:${IMAGE_TAG:-latest}
+    container_name: kb-chat-service
+    environment:
+      DATABASE_URL: ${CHAT_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai-service:8004}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+    expose:
+      - "8005"
+    ports:
+      - "${CHAT_SERVICE_PORT:-8005}:8005"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      ai-service:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8005/health')\""]
+      <<: *healthcheck-defaults
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    container_name: kb-mailhog
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-services
+    ports:
+      - "${MAILHOG_SMTP_PORT:-1025}:1025"
+      - "${MAILHOG_UI_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8025/ || exit 1"]
+      <<: *healthcheck-defaults
+
+  notification-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: notification-service/Dockerfile
+      args:
+        SERVICE_PORT: "8006"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/notification-service:${IMAGE_TAG:-latest}
+    container_name: kb-notification-service
+    environment:
+      DATABASE_URL: ${NOTIFICATION_DATABASE_URL}
+      REDIS_URL: ${REDIS_URL}
+      RABBITMQ_URL: ${RABBITMQ_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8000}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@knowledgebase.local}
+      EMAIL_FROM_NAME: ${EMAIL_FROM_NAME:-Knowledge Base}
+      SMTP_ENABLED: ${SMTP_ENABLED:-false}
+      SMTP_PROVIDER: ${SMTP_PROVIDER:-mailhog}
+      SMTP_HOST: ${SMTP_HOST:-mailhog}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+    expose:
+      - "8006"
+    ports:
+      - "${NOTIFICATION_SERVICE_PORT:-8006}:8006"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8006/health')\""]
+      <<: *healthcheck-defaults
+
+  compromiser-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: compromiser-service/Dockerfile
+      args:
+        SERVICE_PORT: "8007"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/compromiser-service:${IMAGE_TAG:-latest}
+    container_name: kb-compromiser-service
+    user: "0:0"
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+      LOAD_CONCURRENCY: ${CHAOS_LOAD_CONCURRENCY:-40}
+      DOCKER_COMPROMISE_ENABLED: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8007"
+    ports:
+      - "${COMPROMISER_SERVICE_PORT:-8007}:8007"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8007/health')\""]
+      <<: *healthcheck-defaults
+
+  healer-service:
+    <<: *service-defaults
+    build:
+      context: ..
+      dockerfile: healer-service/Dockerfile
+      args:
+        SERVICE_PORT: "8008"
+    image: ${COMPOSE_PROJECT_NAME:-kb}/healer-service:${IMAGE_TAG:-latest}
+    container_name: kb-healer-service
+    user: "0:0"
+    environment:
+      REDIS_URL: ${REDIS_URL}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      UVICORN_WORKERS: "1"
+      PING_INTERVAL_SECONDS: ${HEALER_PING_INTERVAL_SECONDS:-5}
+      HEAL_MODE: ${HEALER_MODE:-docker}
+      FAILURE_THRESHOLD: ${HEALER_FAILURE_THRESHOLD:-3}
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8008"
+    ports:
+      - "${HEALER_SERVICE_PORT:-8008}:8008"
+    depends_on:
+      redis:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+      chat-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8008/health')\""]
+      <<: *healthcheck-defaults
+
+  # ---------------------------------------------------------------------------
+  # GATEWAY LAYER — kb-gateway + kb-services
+  # ---------------------------------------------------------------------------
+
+  kong:
+    image: kong:3.6
+    container_name: kb-kong
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-gateway
+      - kb-services
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: ${KONG_ADMIN_LISTEN:-0.0.0.0:8444}
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_LOG_LEVEL: ${LOG_LEVEL:-info}
+      KONG_NGINX_WORKER_PROCESSES: "2"
+    volumes:
+      - ../kong/kong.yml:/kong/kong.yml:ro
+    ports:
+      - "${KONG_PROXY_PORT:-8000}:8000"
+      - "${KONG_ADMIN_PORT:-8444}:8444"
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+      document-service:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+      chat-service:
+        condition: service_healthy
+      notification-service:
+        condition: service_healthy
+      compromiser-service:
+        condition: service_healthy
+      healer-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      <<: *healthcheck-defaults
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  konga:
+    image: pantsel/konga:0.14.9
+    container_name: kb-konga
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-gateway
+      - kb-data
+    environment:
+      NODE_ENV: production
+      TOKEN_SECRET: ${KONGA_TOKEN_SECRET:?KONGA_TOKEN_SECRET is required}
+      DB_ADAPTER: postgres
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_DATABASE: ${KONGA_DB_DATABASE:-konga_db}
+      KONGA_HOOK_TIMEOUT: 120000
+      KONGA_LOG_LEVEL: info
+    ports:
+      - "${KONGA_PORT:-1337}:1337"
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      kong:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:1337/ || exit 1"]
+      <<: *healthcheck-defaults
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+  frontend:
+    build:
+      context: ../../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ""
+    container_name: kb-frontend
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - kb-gateway
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      kong:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/ || exit 1"]
+      <<: *healthcheck-defaults
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+# =============================================================================
+# NETWORKS
+# =============================================================================
+networks:
+  kb-gateway:
+    name: kb-gateway
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+  kb-services:
+    name: kb-services
+    driver: bridge
+    internal: false
+    ipam:
+      config:
+        - subnet: 172.28.1.0/24
+
+  kb-data:
+    name: kb-data
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.2.0/24
+
+# =============================================================================
+# PERSISTENT VOLUMES
+# =============================================================================
+volumes:
+  postgres_data:
+    name: kb-postgres-data
+  redis_data:
+    name: kb-redis-data
+  rabbitmq_data:
+    name: kb-rabbitmq-data

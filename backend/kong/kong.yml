@@ -1,0 +1,418 @@
+_format_version: "3.0"
+
+# =============================================================================
+# Kong Gateway — AI Knowledge Base SaaS
+#
+# External paths (client-facing):
+#   /api/auth/*      → auth-service
+#   /api/users/*     → user-service
+#   /api/chat/*      → chat-service
+#   /api/document/*  → document-service
+#   /api/ai/*        → ai-service
+#
+# strip_path: true rewrites /api/{service}/foo → upstream /api/v1/foo
+# =============================================================================
+
+consumers:
+  - username: auth-service
+    jwt_secrets:
+      - key: auth-service
+        algorithm: RS256
+        rsa_public_key: |
+          -----BEGIN PUBLIC KEY-----
+          MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0QBvkJPJEMxnSlZXdN06
+          fNhGmde4q/SANWz0FB5bdf0jF/GUkNmzPe90Rbkn1aqsQuY9QsnQlUAwmrJTJEfZ
+          WW15A8PDXzQdCe199nq21a/EP4xlJykhVPZSZI6bfSCxQvw5e7CcQpqDpEWFU4NN
+          1BxyFR3zQKOCWdwyEQml3l+Kduc3WZ0vJoQH8F4/3sjT1O3D61IN1BLVkaK5ExoD
+          3wMRO+Cg71G1jf8zGnLdCFLcZEMU2cV4qx+TVkqFxFd27wrquIkX4Uxc2jfev8ao
+          pXEvqNchvPvl4tTwDHmffqudXHtqUrdA+NBOKF7iefezJZSUHOYjv64y+1JdN4vb
+          IwIDAQAB
+          -----END PUBLIC KEY-----
+
+services:
+  # ---------------------------------------------------------------------------
+  # AUTH — /api/auth
+  # ---------------------------------------------------------------------------
+  - name: auth-service
+    url: http://auth-service:8001/api/v1/auth
+    routes:
+      - name: auth-public
+        paths:
+          - /api/auth
+        strip_path: true
+        path_handling: v1
+        plugins:
+          - name: cors
+          - name: rate-limiting
+            config:
+              minute: 60
+              policy: local
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # USERS — /api/users
+  # ---------------------------------------------------------------------------
+  - name: user-service
+    url: http://user-service:8002/api/v1/users
+    routes:
+      - name: user-routes
+        paths:
+          - /api/users
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: rate-limiting
+            config:
+              minute: 120
+              policy: local
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # TENANTS — /api/tenants
+  # ---------------------------------------------------------------------------
+  - name: tenant-service
+    url: http://user-service:8002/api/v1/tenants
+    routes:
+      - name: tenant-routes
+        paths:
+          - /api/tenants
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: rate-limiting
+            config:
+              minute: 120
+              policy: local
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # CHAT — /api/chat  →  upstream /chats
+  # ---------------------------------------------------------------------------
+  - name: chat-service
+    url: http://chat-service:8005/api/v1/chats
+    routes:
+      - name: chat-routes
+        paths:
+          - /api/chat
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: rate-limiting
+            config:
+              minute: 120
+              policy: local
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # DOCUMENT — /api/document
+  # ---------------------------------------------------------------------------
+  - name: document-service
+    url: http://document-service:8003/api/v1
+    connect_timeout: 60000
+    write_timeout: 180000
+    read_timeout: 180000
+    routes:
+      - name: document-routes
+        paths:
+          - /api/document
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: rate-limiting
+            config:
+              minute: 120
+              policy: local
+          - name: request-size-limiting
+            config:
+              allowed_payload_size: 50
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # AI — /api/ai
+  # ---------------------------------------------------------------------------
+  - name: ai-service
+    url: http://ai-service:8004/api/v1/ai
+    routes:
+      - name: ai-routes
+        paths:
+          - /api/ai
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: rate-limiting
+            config:
+              minute: 60
+              policy: local
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # NOTIFICATIONS (optional)
+  # ---------------------------------------------------------------------------
+  - name: notification-service
+    url: http://notification-service:8006/api/v1/notifications
+    routes:
+      - name: notification-routes
+        paths:
+          - /api/notifications
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                          local roles_chunk = payload_json:match('"roles"%s*:%s*%[([^%]]*)%]')
+                          if roles_chunk then
+                            local parts = {}
+                            for role in roles_chunk:gmatch('"([^"]+)"') do parts[#parts + 1] = role end
+                            if #parts > 0 then kong.service.request.set_header("X-Roles", table.concat(parts, ",")) end
+                          end
+                        end
+                      end
+                    end
+                  end
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  # ---------------------------------------------------------------------------
+  # CHAOS ENGINEERING — compromiser + healer
+  # ---------------------------------------------------------------------------
+  - name: compromiser-service
+    url: http://compromiser-service:8007/api/v1/compromiser
+    routes:
+      - name: compromiser-routes
+        paths:
+          - /api/compromiser
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: post-function
+            config:
+              access:
+                - |
+                  local auth = kong.request.get_header("authorization")
+                  if auth then
+                    local token = auth:match("^[Bb]earer%s+(.+)$")
+                    if token then
+                      local payload_b64 = token:match("^[^.]+%.([^%.]+)%.")
+                      if payload_b64 then
+                        local payload_json = ngx.decode_base64(payload_b64:gsub("-", "+"):gsub("_", "/") .. string.rep("=", (4 - #payload_b64 % 4) % 4))
+                        if payload_json then
+                          local sub = payload_json:match('"sub"%s*:%s*"([^"]+)"')
+                          if sub then kong.service.request.set_header("X-User-Id", sub) end
+                          local tenant = payload_json:match('"tenant_id"%s*:%s*"([^"]+)"')
+                          if tenant then kong.service.request.set_header("X-Tenant-Id", tenant) end
+                        end
+                      end
+                    end
+                  end
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+  - name: healer-service
+    url: http://healer-service:8008/api/v1/healer
+    routes:
+      - name: healer-routes
+        paths:
+          - /api/healer
+        strip_path: true
+        plugins:
+          - name: cors
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+          - name: file-log
+            config:
+              path: /dev/stdout
+
+plugins:
+  - name: correlation-id
+    config:
+      header_name: X-Request-Id
+      generator: uuid
+      echo_downstream: true

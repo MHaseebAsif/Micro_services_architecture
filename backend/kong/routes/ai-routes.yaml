@@ -1,0 +1,10 @@
+service: ai-service
+upstream: http://ai-service:8004/api/v1
+path: /api/ai
+strip_path: true
+plugins:
+  - cors
+  - jwt
+  - request-transformer
+  - rate-limiting
+  - file-log

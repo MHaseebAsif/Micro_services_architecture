@@ -1,0 +1,5 @@
+# Request logging to stdout (Kong file-log / http-log alternative)
+name: file-log
+config:
+  path: /dev/stdout
+  reopen: false

@@ -1,0 +1,14 @@
+# Auth service public routes (no JWT)
+paths:
+  - /api/auth/signup
+  - /api/auth/verify-otp
+  - /api/auth/resend-otp
+  - /api/auth/login
+  - /api/auth/refresh
+  - /api/auth/forgot-password
+  - /api/auth/reset-password
+  - /api/auth/.well-known/jwks.json
+plugins:
+  - cors
+  - rate-limiting
+  - file-log

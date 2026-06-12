@@ -1,0 +1,42 @@
+# Production overlay — use with:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env up -d
+#
+# Hardens the stack:
+#   - Removes direct host exposure of databases and microservices
+#   - Only Kong (API) and Konga (admin UI) are reachable from outside
+
+services:
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  rabbitmq:
+    ports: !reset []
+
+  auth-service:
+    ports: !reset []
+
+  user-service:
+    ports: !reset []
+
+  document-service:
+    ports: !reset []
+
+  ai-service:
+    ports: !reset []
+
+  chat-service:
+    ports: !reset []
+
+  notification-service:
+    ports: !reset []
+
+  kong:
+    ports:
+      - "${KONG_PROXY_PORT:-8000}:8000"
+
+  konga:
+    ports:
+      - "127.0.0.1:${KONGA_PORT:-1337}:1337"

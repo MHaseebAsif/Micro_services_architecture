@@ -1,0 +1,11 @@
+service: document-service
+upstream: http://document-service:8003/api/v1
+path: /api/document
+strip_path: true
+plugins:
+  - cors
+  - jwt
+  - request-transformer
+  - rate-limiting
+  - request-size-limiting
+  - file-log

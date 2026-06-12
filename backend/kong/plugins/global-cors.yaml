@@ -1,0 +1,23 @@
+# Global plugins applied to all routes
+name: cors
+config:
+  origins:
+    - "*"
+  methods:
+    - GET
+    - POST
+    - PUT
+    - PATCH
+    - DELETE
+    - OPTIONS
+  headers:
+    - Authorization
+    - Content-Type
+    - X-Request-Id
+    - X-User-Id
+    - X-Tenant-Id
+    - X-Roles
+  exposed_headers:
+    - X-Request-Id
+  credentials: true
+  max_age: 3600

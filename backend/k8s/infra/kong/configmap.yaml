@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kong-declarative-config
+  namespace: knowledgebase
+  labels:
+    app: kong
+data:
+  # Full config: kubectl create configmap kong-declarative-config \
+  #   --from-file=kong.yml=../../kong/kong.yml -n knowledgebase --dry-run=client -o yaml | kubectl apply -f -
+  kong.yml: |
+    _format_version: "3.0"
+    # Mount production config from backend/kong/kong.yml via CI/CD or:
+    # kubectl create configmap kong-declarative-config --from-file=kong.yml=backend/kong/kong.yml -n knowledgebase --dry-run=client -o yaml | kubectl apply -f -
+    services: []

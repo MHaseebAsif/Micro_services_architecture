@@ -1,0 +1,13 @@
+# Aerich migration history for auth-service.
+#
+# Generated files (do not edit by hand):
+#   models/0_<timestamp>_init.py
+#   models/1_<timestamp>_<name>.py
+#
+# Workflow:
+#   1. Change Tortoise models in models/
+#   2. ./scripts/makemigration.sh <name>
+#   3. ./scripts/migrate.sh
+#
+# Docker:
+#   docker compose --profile migrate run --rm auth-migrate

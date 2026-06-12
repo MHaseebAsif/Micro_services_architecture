@@ -1,0 +1,9 @@
+# JWT validation plugin (attach to protected routes)
+name: jwt
+config:
+  key_claim_name: iss
+  claims_to_verify:
+    - exp
+  header_names:
+    - authorization
+  run_on_preflight: false

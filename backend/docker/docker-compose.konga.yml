@@ -1,0 +1,16 @@
+services:
+  konga:
+    environment:
+      NODE_ENV: production
+      TOKEN_SECRET: ${KONGA_TOKEN_SECRET:?KONGA_TOKEN_SECRET is required}
+      DB_ADAPTER: postgres
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      DB_DATABASE: ${KONGA_DB_DATABASE:-konga_db}
+      KONGA_HOOK_TIMEOUT: 120000
+      KONGA_LOG_LEVEL: info
+    networks:
+      - kb-gateway
+      - kb-data
